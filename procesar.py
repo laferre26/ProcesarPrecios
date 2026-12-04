@@ -30,7 +30,11 @@ Uso:
     procesar.py              # se conecta al SFTP y a la BD vía bridge-api (lo que corre el timer)
     procesar.py --forzar     # vuelve a procesar el más reciente aunque no haya cambiado
     procesar.py --simular    # muestra qué cambiaría en la BD sin guardar nada ni enviar correo
-    procesar.py --simular --tipo herramienta   # --forzar/--simular de un solo tipo
+    procesar.py --tipo recomendador   # solo un tipo: lo que corre cada timer del server
+    procesar.py --simular --tipo herramienta
+
+Timers del server (deploy/): pricelabs-sftp.timer corre el Recomendador cada 15 minutos y
+pricelabs-herramienta.timer corre Herramienta una vez al día a las 21:00 (hora de México).
     procesar.py --local X    # procesa el archivo local X e imprime el resultado
 """
 
@@ -446,42 +450,52 @@ def avisar(asunto, cuerpo_html):
     enviar_correo(correo, asunto, cuerpo_html, correo["alertas"])
 
 
-def ejecutar_con_alerta():
+def marca_alerta(tipos):
+    """Archivo que existe mientras haya una falla ya avisada; uno por cada corrida del timer
+    (cada timer procesa sus tipos), para que la falla de uno no se dé por resuelta con el otro."""
+    if len(tipos) == len(TIPOS):
+        return ALERTA
+    return ALERTA.with_name(ALERTA.name + "_" + "_".join(t.nombre.lower() for t in tipos))
+
+
+def ejecutar_con_alerta(tipos=TIPOS):
     """Corrida del timer: avisa al primer fallo y al recuperarse, no en cada ciclo."""
     import socket
 
     equipo = socket.gethostname()
+    marca = marca_alerta(tipos)
+    cuales = ", ".join(t.nombre for t in tipos)
     try:
-        ejecutar_sftp()
+        ejecutar_sftp(tipos=tipos)
     except Exception as e:
         log.exception("Falló el proceso")
-        if not ALERTA.exists():
+        if not marca.exists():
             detalle = html.escape(f"{type(e).__name__}: {e}"[:2000])
             try:
                 avisar(
-                    "ALERTA: falló la actualización de precios de Pricelabs",
+                    f"ALERTA: falló la actualización de precios de Pricelabs ({cuales})",
                     "<html><body style='font-family:Arial,sans-serif;color:#333'>"
-                    "<h2>Falló la actualización de precios</h2>"
+                    f"<h2>Falló la actualización de precios ({html.escape(cuales)})</h2>"
                     f"<p>Equipo: <strong>{html.escape(equipo)}</strong></p><pre>{detalle}</pre>"
-                    "<p>El proceso sigue reintentando cada 15 minutos. Revisa si los precios ya se "
-                    "aplicaron antes de reprocesar. Detalle en el servidor:</p>"
-                    "<pre>journalctl -u pricelabs-sftp.service -n 50 --no-pager</pre>"
+                    "<p>El proceso lo vuelve a intentar en su siguiente corrida. Revisa si los precios "
+                    "ya se aplicaron antes de reprocesar. Detalle en el servidor:</p>"
+                    "<pre>journalctl -u 'pricelabs-*' -n 50 --no-pager</pre>"
                     "</body></html>",
                 )
-                ALERTA.touch()
+                marca.touch()
             except Exception:
                 # Sin marca: el siguiente ciclo vuelve a intentar la alerta
                 log.exception("No se pudo enviar la alerta")
         sys.exit(1)
 
-    if ALERTA.exists():
+    if marca.exists():
         avisar(
-            "Resuelto: la actualización de precios de Pricelabs volvió a funcionar",
+            f"Resuelto: la actualización de precios de Pricelabs ({cuales}) volvió a funcionar",
             "<html><body style='font-family:Arial,sans-serif;color:#333'>"
-            f"<p>El proceso en <strong>{html.escape(equipo)}</strong> volvió a correr sin errores.</p>"
-            "</body></html>",
+            f"<p>El proceso de {html.escape(cuales)} en <strong>{html.escape(equipo)}</strong> "
+            "volvió a correr sin errores.</p></body></html>",
         )
-        ALERTA.unlink()
+        marca.unlink()
 
 
 def main():
@@ -493,10 +507,8 @@ def main():
     parser.add_argument("--simular", action="store_true",
                         help="mostrar qué cambiaría en la BD sin guardar nada ni enviar correo")
     parser.add_argument("--tipo", choices=[t.nombre.lower() for t in TIPOS],
-                        help="con --forzar o --simular, solo ese tipo de archivo (por defecto todos)")
+                        help="solo ese tipo de archivo (por defecto todos); cada timer usa el suyo")
     args = parser.parse_args()
-    if args.tipo and not (args.forzar or args.simular):
-        parser.error("--tipo solo se usa con --forzar o --simular")
     tipos = tuple(t for t in TIPOS if not args.tipo or t.nombre.lower() == args.tipo)
 
     if args.local:
@@ -504,7 +516,7 @@ def main():
     elif args.forzar or args.simular:
         ejecutar_sftp(args.forzar, args.simular, tipos)
     else:
-        ejecutar_con_alerta()
+        ejecutar_con_alerta(tipos)
 
 
 if __name__ == "__main__":

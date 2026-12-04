@@ -1,5 +1,5 @@
 [Unit]
-Description=Revisa el SFTP de Pricelabs cada 15 minutos
+Description=Revisa el Recomendador de Pricelabs cada 15 minutos
 
 [Timer]
 OnBootSec=2min

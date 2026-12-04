@@ -1,5 +1,5 @@
 [Unit]
-Description=Procesa el CSV Recomendador La Ferre del SFTP de Pricelabs
+Description=Procesa el CSV Recomendador La Ferre del SFTP de Pricelabs (cada 15 min)
 Wants=network-online.target
 After=network-online.target
 
@@ -7,4 +7,4 @@ After=network-online.target
 Type=oneshot
 User=pricelabs
 WorkingDirectory=/opt/pricelabs-sftp/app
-ExecStart=/opt/pricelabs-sftp/.venv/bin/python /opt/pricelabs-sftp/app/procesar.py
+ExecStart=/opt/pricelabs-sftp/.venv/bin/python /opt/pricelabs-sftp/app/procesar.py --tipo recomendador

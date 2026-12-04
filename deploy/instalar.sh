@@ -29,11 +29,11 @@ fi
 [ -d "$BASE/.venv" ] || como python3 -m venv "$BASE/.venv"
 como "$BASE/.venv/bin/pip" install -q -r "$BASE/app/requirements.txt"
 
-install -m 644 "$BASE/app/deploy/pricelabs-sftp.service" "$BASE/app/deploy/pricelabs-sftp.timer" /etc/systemd/system/
+install -m 644 "$BASE"/app/deploy/pricelabs-*.service "$BASE"/app/deploy/pricelabs-*.timer /etc/systemd/system/
 systemctl daemon-reload
 
 CONFIG="$BASE/.config/pricelabs-sftp/config.ini"
 HOSTS="$BASE/.ssh/known_hosts"
 [ -f "$CONFIG" ] || echo "FALTA: $CONFIG (dueño $USUARIO, permisos 600)"
 [ -f "$HOSTS" ]  || echo "FALTA: $HOSTS (dueño $USUARIO, con la llave del SFTP)"
-echo "Instalado en $BASE. El timer sigue apagado."
+echo "Instalado en $BASE. Este script no prende ni apaga timers; revisa con: systemctl list-timers 'pricelabs-*'"
