@@ -96,6 +96,16 @@ def leer_remoto(sftp, ruta):
         return None
 
 
+def decodificar(contenido):
+    """Pricelabs no siempre manda UTF-8: si trae acentos o '½' en Windows-1252 se lee así."""
+    for codificacion in ("utf-8-sig", "cp1252"):
+        try:
+            return contenido.decode(codificacion)
+        except UnicodeDecodeError:
+            pass
+    return contenido.decode("latin-1")
+
+
 def sql_texto(valor):
     return "'" + valor.strip().replace("'", "''") + "'"
 
@@ -377,7 +387,7 @@ def procesar_tipo(sftp, config, tipo, archivos, forzar=False, simular=False):
     reciente = max(candidatos, key=lambda a: a.st_mtime).filename
     salida = f"{destino}/{nombre_salida(reciente, tipo)}"
 
-    filas = leer_filas(leer_remoto(sftp, f"{origen}/{reciente}").decode("utf-8-sig"))
+    filas = leer_filas(decodificar(leer_remoto(sftp, f"{origen}/{reciente}")))
     resultado_inserts = generar_inserts(filas)
 
     if not (forzar or simular) and leer_remoto(sftp, salida) == resultado_inserts.encode("utf-8"):
@@ -512,7 +522,7 @@ def main():
     tipos = tuple(t for t in TIPOS if not args.tipo or t.nombre.lower() == args.tipo)
 
     if args.local:
-        sys.stdout.write(generar_inserts(leer_filas(args.local.read_text(encoding="utf-8-sig"))))
+        sys.stdout.write(generar_inserts(leer_filas(decodificar(args.local.read_bytes()))))
     elif args.forzar or args.simular:
         ejecutar_sftp(args.forzar, args.simular, tipos)
     else:
