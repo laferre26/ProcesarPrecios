@@ -1,43 +1,3 @@
-"""Busca en el SFTP de Pricelabs el último CSV de cada tipo ("Recomendador_La Ferre" y
-"Herramienta_La Ferre"), lo carga en LFActualiza, aplica los precios en ListaPreciosD,
-sube el archivo de INSERT a la carpeta Procesado y avisa por correo.
-
-Cada tipo se procesa y se identifica por separado (ver TIPOS): su propio nombre en Procesado
-(LFActualiza_* / LFHerramienta_*), su Referencia en los movimientos de Intelisis
-("Pricelabs" / "Pricelabs Herramienta") y su propio correo. Si uno falla, los demás siguen.
-
-Pricelabs a veces vuelve a subir un archivo con el mismo nombre y datos distintos, por eso
-se compara el contenido contra lo que hay en Procesado y no solo el nombre.
-
-En la BD solo se tocan los artículos/listas que vienen en el archivo, todo en una transacción:
-  - LFActualiza: se borra el renglón anterior y se inserta el nuevo (respaldo).
-  - Se crea un movimiento "Precios" de Intelisis (PC/PCD) con todas las listas, a nombre de
-    PLABS000, y se afecta con spAfectar: Intelisis aplica Precio en ListaPreciosD (PrecioMinimo
-    no se toca) y el movimiento queda CONCLUIDO con folio, como registro igual a los manuales.
-    Si Intelisis no lo concluye se deshace todo.
-  - Si el artículo no estaba en la lista se da de alta con PrecioMinimo = 96% del precio,
-    igual que xpActualizarPrecioLista, y también va en el movimiento.
-  - El cambio se registra además en ArtPrecioHist (el movimiento no escribe ahí).
-    No se aplican variaciones mayores a ±60% ni precios de listas/artículos que no existen;
-    esos renglones se reportan en el correo.
-  - Los de variación mayor a ±60% quedan además en un movimiento "Precios" SIN AFECTAR de
-    PLABS000, para que el equipo de Precios los revise y los afecte desde Intelisis.
-
-Si la corrida del timer falla se avisa por correo una sola vez, y otra vez cuando se recupera.
-El aviso va solo a `alertas` de la sección [correo].
-
-Uso:
-    procesar.py              # se conecta al SFTP y a la BD vía bridge-api (lo que corre el timer)
-    procesar.py --forzar     # vuelve a procesar el más reciente aunque no haya cambiado
-    procesar.py --simular    # muestra qué cambiaría en la BD sin guardar nada ni enviar correo
-    procesar.py --tipo recomendador   # solo un tipo: lo que corre cada timer del server
-    procesar.py --simular --tipo herramienta
-
-Timers del server (deploy/): pricelabs-sftp.timer corre el Recomendador cada 15 minutos y
-pricelabs-herramienta.timer corre Herramienta una vez al día a las 21:00 (hora de México).
-    procesar.py --local X    # procesa el archivo local X e imprime el resultado
-"""
-
 import argparse
 import configparser
 import csv
@@ -52,16 +12,15 @@ from pathlib import Path
 from typing import NamedTuple
 
 CONFIG = Path.home() / ".config" / "pricelabs-sftp" / "config.ini"
-ALERTA = CONFIG.with_name("alerta_enviada")  # existe mientras haya una falla ya avisada
+ALERTA = CONFIG.with_name("alerta_enviada")  
 
 
 class Tipo(NamedTuple):
-    """Un tipo de archivo de Pricelabs; cada uno se procesa por separado."""
-    nombre: str      # para el log, el correo y --tipo
-    prefijo: str     # inicio del nombre del CSV en el SFTP
-    salida: str      # reemplaza al prefijo en el nombre del archivo que se deja en Procesado
-    referencia: str  # PC.Referencia de sus movimientos en Intelisis
-    asunto: str      # asunto del correo
+    nombre: str      
+    prefijo: str     
+    salida: str     
+    referencia: str  
+    asunto: str      
 
     @property
     def patron(self):
@@ -75,10 +34,10 @@ TIPOS = (
          "Lista de Precios Actualizada - Herramienta"),
 )
 
-VARIACION_MAXIMA = 60  # %, mismo límite que xpActualizarPrecioLista
+VARIACION_MAXIMA = 60  
 
 EMPRESA = "FERRE"
-USUARIO_INTELISIS = "PLABS000"  # usuario con el que queda el movimiento "Precios"
+USUARIO_INTELISIS = "PLABS000" 
 
 log = logging.getLogger("pricelabs")
 
@@ -88,7 +47,6 @@ def nombre_salida(nombre, tipo=TIPOS[0]):
 
 
 def leer_remoto(sftp, ruta):
-    """Contenido del archivo remoto, o None si no existe."""
     try:
         with sftp.open(ruta, "rb") as f:
             return f.read()
@@ -97,7 +55,6 @@ def leer_remoto(sftp, ruta):
 
 
 def decodificar(contenido):
-    """Pricelabs no siempre manda UTF-8: si trae acentos o '½' en Windows-1252 se lee así."""
     for codificacion in ("utf-8-sig", "cp1252"):
         try:
             return contenido.decode(codificacion)
@@ -111,7 +68,6 @@ def sql_texto(valor):
 
 
 def leer_filas(texto_csv):
-    """Lista de (codigo, precio, lista); si un artículo/lista se repite gana el último."""
     filas = {}
     for num, fila in enumerate(csv.DictReader(io.StringIO(texto_csv)), start=2):
         try:
@@ -134,14 +90,7 @@ def generar_inserts(filas):
 
 
 def armar_lote(filas, archivo, guardar=True, referencia="Pricelabs"):
-    """Un solo lote T-SQL: carga LFActualiza y desde ahí aplica con un movimiento "Precios".
-
-    Devuelve un renglón por artículo/lista con el precio anterior, el nuevo, el estado y el
-    folio del movimiento (None si no hubo nada que aplicar).
-    Con guardar=False hace todo, incluso afectar el movimiento, y al final un ROLLBACK.
-    """
     valores = [f"({sql_texto(codigo)},{precio},{sql_texto(lista)})" for codigo, precio, lista in filas]
-    # SQL Server acepta máximo 1000 renglones por VALUES
     inserts = "\n".join(
         "INSERT INTO @nuevos (SKU, precio, list) VALUES\n" + ",\n".join(valores[i:i + 1000]) + ";"
         for i in range(0, len(valores), 1000)
@@ -229,7 +178,6 @@ SELECT SKU, list, anterior, nuevo, estado, @MovID movid, @IDPendiente pendiente 
 
 
 def aplicar_en_bd(cfg, filas, archivo, guardar=True, referencia="Pricelabs"):
-    """Manda el lote al bridge-api de la intranet, que lo ejecuta desde la red de la BD."""
     import json
     import urllib.request
 
@@ -240,7 +188,6 @@ def aplicar_en_bd(cfg, filas, archivo, guardar=True, referencia="Pricelabs"):
         method="POST",
     )
     try:
-        # Afectar el movimiento en Intelisis puede tardar con archivos grandes
         with urllib.request.urlopen(peticion, timeout=600) as r:
             respuesta = json.load(r)
     except urllib.error.HTTPError as e:
@@ -252,12 +199,10 @@ def aplicar_en_bd(cfg, filas, archivo, guardar=True, referencia="Pricelabs"):
 
 
 def folio(resultado):
-    """MovID del movimiento "Precios" generado, o None si no hubo cambios que aplicar."""
     return next((r["movid"] for r in resultado if r.get("movid")), None)
 
 
 def pendiente(resultado):
-    """ID (PC.ID) del movimiento "Precios" sin afectar con los fuera de rango, o None."""
     return next((r["pendiente"] for r in resultado if r.get("pendiente")), None)
 
 
@@ -356,9 +301,6 @@ def conectar(cfg):
         client.connect(host, port=port, username=user,
                        key_filename=str(Path(key_file).expanduser()), timeout=30)
         return client
-
-    # El servidor no acepta el método "password", solo "keyboard-interactive":
-    # se responde la contraseña a cada pregunta que haga el servidor
     import socket
 
     sock = socket.create_connection((host, port), timeout=30)
@@ -375,8 +317,6 @@ def conectar(cfg):
 
 
 def procesar_tipo(sftp, config, tipo, archivos, forzar=False, simular=False):
-    """Procesa el archivo más reciente de un tipo. Devuelve (archivo, resultado) si aplicó
-    precios en la BD, o None si no había nada que hacer o fue simulación."""
     origen = config["sftp"]["origen"].rstrip("/")
     destino = config["sftp"]["destino"].rstrip("/")
 
@@ -404,15 +344,11 @@ def procesar_tipo(sftp, config, tipo, archivos, forzar=False, simular=False):
                 print(f"{r['estado']:<20} {r['SKU']:<20} {r['list']:<22} {r['anterior']} -> {r['nuevo']}")
         return None
 
-    # Primero la BD: si falla no se sube el archivo y el siguiente ciclo lo reintenta.
-    # Reaplicar es seguro porque LFActualiza se reemplaza por artículo/lista y en
-    # ListaPreciosD los precios que ya quedaron iguales salen como "Sin cambio".
     resultado = aplicar_en_bd(config["bridge"], filas, reciente, referencia=tipo.referencia)
     log.info("[%s] BD actualizada con %s: %s; movimiento: %s; por revisar: %s",
              tipo.nombre, reciente, resumen(resultado), folio(resultado) or "ninguno",
              pendiente(resultado) or "ninguno")
 
-    # Se sube con nombre temporal y luego se renombra, para que nadie lea un archivo a medias
     temporal = salida + ".tmp"
     sftp.putfo(io.BytesIO(resultado_inserts.encode("utf-8")), temporal)
     sftp.posix_rename(temporal, salida)
@@ -421,7 +357,6 @@ def procesar_tipo(sftp, config, tipo, archivos, forzar=False, simular=False):
 
 
 def ejecutar_sftp(forzar=False, simular=False, tipos=TIPOS):
-    """Procesa cada tipo por separado: si uno falla, los demás siguen y al final se reporta."""
     config = cargar_config()
     errores, aplicados = [], []
 
@@ -440,7 +375,6 @@ def ejecutar_sftp(forzar=False, simular=False, tipos=TIPOS):
     finally:
         client.close()
 
-    # Los correos van al final: si fallan, los precios ya quedaron aplicados y no se reintenta
     for tipo, archivo, resultado in aplicados:
         try:
             enviar_correo(config["correo"], tipo.asunto, armar_correo(archivo, resultado, tipo.asunto))
@@ -455,21 +389,17 @@ def ejecutar_sftp(forzar=False, simular=False, tipos=TIPOS):
 
 
 def avisar(asunto, cuerpo_html):
-    """Correo de estado del proceso: va solo a `alertas` de [correo], nunca a `para`."""
     correo = cargar_config()["correo"]
     enviar_correo(correo, asunto, cuerpo_html, correo["alertas"])
 
 
 def marca_alerta(tipos):
-    """Archivo que existe mientras haya una falla ya avisada; uno por cada corrida del timer
-    (cada timer procesa sus tipos), para que la falla de uno no se dé por resuelta con el otro."""
     if len(tipos) == len(TIPOS):
         return ALERTA
     return ALERTA.with_name(ALERTA.name + "_" + "_".join(t.nombre.lower() for t in tipos))
 
 
 def ejecutar_con_alerta(tipos=TIPOS):
-    """Corrida del timer: avisa al primer fallo y al recuperarse, no en cada ciclo."""
     import socket
 
     equipo = socket.gethostname()
@@ -494,7 +424,6 @@ def ejecutar_con_alerta(tipos=TIPOS):
                 )
                 marca.touch()
             except Exception:
-                # Sin marca: el siguiente ciclo vuelve a intentar la alerta
                 log.exception("No se pudo enviar la alerta")
         sys.exit(1)
 
