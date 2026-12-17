@@ -6,6 +6,7 @@ import io
 import logging
 import re
 import sys
+import time
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -35,6 +36,7 @@ TIPOS = (
 )
 
 VARIACION_MAXIMA = 60  
+VENTANA_HORAS = 48
 
 EMPRESA = "FERRE"
 USUARIO_INTELISIS = "PLABS000" 
@@ -67,13 +69,23 @@ def sql_texto(valor):
     return "'" + valor.strip().replace("'", "''") + "'"
 
 
+MILES = re.compile(r"^\d{1,3}(,\d{3})+(\.\d+)?$")
+
+
+def leer_precio(texto):
+    texto = texto.strip()
+    if MILES.match(texto):
+        texto = texto.replace(",", "")
+    return Decimal(texto)
+
+
 def leer_filas(texto_csv):
     filas = {}
     for num, fila in enumerate(csv.DictReader(io.StringIO(texto_csv)), start=2):
         try:
             codigo = fila["Cod_articulo"].strip()
             lista = fila["Lista_base"].strip()
-            precio = Decimal(fila["Precio"].strip())
+            precio = leer_precio(fila["Precio"])
         except (KeyError, AttributeError, InvalidOperation):
             log.warning("Fila %d inválida, se omite: %s", num, fila)
             continue
@@ -316,44 +328,54 @@ def conectar(cfg):
     return client
 
 
-def procesar_tipo(sftp, config, tipo, archivos, forzar=False, simular=False):
+def pendientes(sftp, config, tipo, archivos, forzar=False):
+    """Archivos del tipo de las últimas VENTANA_HORAS, del más viejo al más nuevo; con --forzar solo el más reciente."""
+    candidatos = sorted((a for a in archivos if tipo.patron.match(a.filename)), key=lambda a: a.st_mtime)
+    if forzar:
+        return [a.filename for a in candidatos[-1:]]
+    limite = time.time() - VENTANA_HORAS * 3600
+    return [a.filename for a in candidatos if a.st_mtime >= limite]
+
+
+def procesar_archivo(sftp, config, tipo, archivo, forzar=False, simular=False, vistos=None):
     origen = config["sftp"]["origen"].rstrip("/")
     destino = config["sftp"]["destino"].rstrip("/")
+    salida = f"{destino}/{nombre_salida(archivo, tipo)}"
 
-    candidatos = [a for a in archivos if tipo.patron.match(a.filename)]
-    if not candidatos:
-        log.info("[%s] No hay archivos %s en %s", tipo.nombre, tipo.prefijo, origen)
-        return None
-    reciente = max(candidatos, key=lambda a: a.st_mtime).filename
-    salida = f"{destino}/{nombre_salida(reciente, tipo)}"
-
-    filas = leer_filas(decodificar(leer_remoto(sftp, f"{origen}/{reciente}")))
+    filas = leer_filas(decodificar(leer_remoto(sftp, f"{origen}/{archivo}")))
     resultado_inserts = generar_inserts(filas)
 
-    if not (forzar or simular) and leer_remoto(sftp, salida) == resultado_inserts.encode("utf-8"):
-        log.info("[%s] %s ya fue procesado (%s es igual), nada que hacer", tipo.nombre, reciente, salida)
+    if vistos is None:
+        vistos = {}
+    if not forzar and resultado_inserts in vistos:
+        log.info("[%s] %s es igual a %s, se omite", tipo.nombre, archivo, vistos[resultado_inserts])
+        return None
+    if not forzar and leer_remoto(sftp, salida) == resultado_inserts.encode("utf-8"):
+        log.info("[%s] %s ya fue procesado (%s es igual), nada que hacer", tipo.nombre, archivo, salida)
+        vistos[resultado_inserts] = archivo
         return None
 
     if simular:
-        resultado = aplicar_en_bd(config["bridge"], filas, reciente, guardar=False, referencia=tipo.referencia)
+        resultado = aplicar_en_bd(config["bridge"], filas, archivo, guardar=False, referencia=tipo.referencia)
         log.info("[%s] SIMULACIÓN de %s (no se guardó nada): %s; movimiento: %s; por revisar: %s",
-                 tipo.nombre, reciente, resumen(resultado), folio(resultado) or "ninguno",
+                 tipo.nombre, archivo, resumen(resultado), folio(resultado) or "ninguno",
                  pendiente(resultado) or "ninguno")
         for r in resultado:
             if r["estado"] != "Sin cambio":
                 print(f"{r['estado']:<20} {r['SKU']:<20} {r['list']:<22} {r['anterior']} -> {r['nuevo']}")
         return None
 
-    resultado = aplicar_en_bd(config["bridge"], filas, reciente, referencia=tipo.referencia)
+    resultado = aplicar_en_bd(config["bridge"], filas, archivo, referencia=tipo.referencia)
+    vistos[resultado_inserts] = archivo
     log.info("[%s] BD actualizada con %s: %s; movimiento: %s; por revisar: %s",
-             tipo.nombre, reciente, resumen(resultado), folio(resultado) or "ninguno",
+             tipo.nombre, archivo, resumen(resultado), folio(resultado) or "ninguno",
              pendiente(resultado) or "ninguno")
 
     temporal = salida + ".tmp"
     sftp.putfo(io.BytesIO(resultado_inserts.encode("utf-8")), temporal)
     sftp.posix_rename(temporal, salida)
-    log.info("[%s] Procesado %s -> %s (%d inserts)", tipo.nombre, reciente, salida, resultado_inserts.count("\n"))
-    return reciente, resultado
+    log.info("[%s] Procesado %s -> %s (%d inserts)", tipo.nombre, archivo, salida, resultado_inserts.count("\n"))
+    return archivo, resultado
 
 
 def ejecutar_sftp(forzar=False, simular=False, tipos=TIPOS):
@@ -363,15 +385,22 @@ def ejecutar_sftp(forzar=False, simular=False, tipos=TIPOS):
     client = conectar(config["sftp"])
     try:
         sftp = client.open_sftp()
-        archivos = sftp.listdir_attr(config["sftp"]["origen"].rstrip("/"))
+        origen = config["sftp"]["origen"].rstrip("/")
+        archivos = sftp.listdir_attr(origen)
         for tipo in tipos:
-            try:
-                hecho = procesar_tipo(sftp, config, tipo, archivos, forzar, simular)
-                if hecho:
-                    aplicados.append((tipo, *hecho))
-            except Exception as e:
-                log.exception("[%s] Falló el proceso", tipo.nombre)
-                errores.append(f"{tipo.nombre}: {type(e).__name__}: {e}")
+            lista = pendientes(sftp, config, tipo, archivos, forzar)
+            if not lista:
+                log.info("[%s] No hay archivos %s de las últimas %d horas en %s",
+                         tipo.nombre, tipo.prefijo, VENTANA_HORAS, origen)
+            vistos = {}
+            for archivo in lista:
+                try:
+                    hecho = procesar_archivo(sftp, config, tipo, archivo, forzar, simular, vistos)
+                    if hecho:
+                        aplicados.append((tipo, *hecho))
+                except Exception as e:
+                    log.exception("[%s] Falló %s", tipo.nombre, archivo)
+                    errores.append(f"{tipo.nombre} ({archivo}): {type(e).__name__}: {e}")
     finally:
         client.close()
 
@@ -442,7 +471,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--local", type=Path, help="procesar un CSV local e imprimir el resultado")
     parser.add_argument("--forzar", action="store_true",
-                        help="reprocesar el más reciente aunque no haya cambiado")
+                        help="reprocesar el más reciente aunque ya se haya procesado")
     parser.add_argument("--simular", action="store_true",
                         help="mostrar qué cambiaría en la BD sin guardar nada ni enviar correo")
     parser.add_argument("--tipo", choices=[t.nombre.lower() for t in TIPOS],
